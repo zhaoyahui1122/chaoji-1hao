@@ -14,11 +14,11 @@ router = APIRouter()
 Timeframe = Literal["5m", "15m", "30m", "1h", "4h"]
 Symbol = str
 DataSource = Literal["mock", "gate"]
-StrategyType = Literal["classic", "turtle", "ict", "ifvg", "macd_trend"]
+StrategyType = Literal["ict", "ifvg"]
 
 
 class BacktestRequest(BaseModel):
-    strategy_type: StrategyType = "classic"
+    strategy_type: StrategyType = "ict"
 
     symbol: Symbol = SETTINGS.default_symbol
     timeframe: Timeframe = SETTINGS.default_timeframe

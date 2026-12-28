@@ -642,7 +642,7 @@ def test_runner_run_once_accepts_50x_leverage():
                 "symbol": "BTC_USDT",
                 "symbols": ["BTC_USDT"],
                 "timeframe": "15m",
-                "strategy_type": "classic",
+                "strategy_type": "ict",
                 "data_source": "gate",
                 "trade_mode": "paper",
                 "leverage": 50,
@@ -705,7 +705,7 @@ def test_run_single_symbol_cycle_with_existing_position_does_not_raise_trade_mod
         config={
             "symbol": "BTC_USDT",
             "trade_mode": "paper",
-            "strategy_type": "classic",
+            "strategy_type": "ict",
             "stop_loss_pct": 0.02,
             "take_profit_pct": 0.05,
         },
@@ -719,7 +719,7 @@ def test_run_single_symbol_cycle_with_existing_position_does_not_raise_trade_mod
         data_source="gate",
         fee_rate=0.00015,
         slippage_rate=0.0001,
-        strategy_type="classic",
+        strategy_type="ict",
         broker=broker,
         pre_fetched_data={"df": df, "market_meta": {"actual_source": "gate"}},
     )
@@ -736,7 +736,7 @@ def test_scheduler_runtime_config_prefers_runner_last_config():
         {
             "symbol": "BTC_USDT",
             "timeframe": "15m",
-            "strategy_type": "classic",
+            "strategy_type": "ict",
             "leverage": 5,
         },
     )
@@ -752,7 +752,7 @@ def test_scheduler_runtime_config_prefers_runner_last_config():
                 "symbol": "BTC_USDT",
                 "symbols": ["BTC_USDT", "ETH_USDT"],
                 "timeframe": "15m",
-                "strategy_type": "classic",
+                "strategy_type": "ict",
                 "leverage": 50,
             },
         },

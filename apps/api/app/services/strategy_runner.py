@@ -19,18 +19,8 @@ from app.services.risk import (
     validate_stop_loss_against_liquidation,
 )
 from app.services.strategy_store import load_strategy_config
-from app.strategy.boll_rsi_ma import (
-    apply_entry_filters as classic_apply_entry_filters,
-    compute_indicators as classic_compute_indicators,
-    generate_signal as classic_generate_signal,
-)
-from app.strategy.turtle import prepare_signals as turtle_prepare_signals
 from app.strategy.ict import generate_signal as ict_generate_signal
 from app.strategy.ifvg import generate_signal as ifvg_generate_signal
-from app.strategy.macd_trend import (
-    compute_indicators as macd_compute_indicators,
-    prepare_signals as macd_prepare_signals,
-)
 
 logger = get_logger(__name__)
 
@@ -60,87 +50,10 @@ def _build_liquidation_guard_message(leverage: int, stop_loss_pct: float, liquid
     )
 
 
-def _run_classic_signal(config: dict[str, Any], df, last_row) -> tuple[str | None, dict[str, Any] | None]:
-    """Run classic strategy and return (signal, extra_meta)."""
-    ind = classic_compute_indicators(
-        df,
-        boll_period=int(config.get("boll_period", 20)),
-        boll_std=float(config.get("boll_std", 2.0)),
-        rsi_period=int(config.get("rsi_period", 14)),
-        ma_short=int(config.get("ma_short", 9)),
-        ma_long=int(config.get("ma_long", 21)),
-        macd_fast=int(config.get("macd_fast", 12)),
-        macd_slow=int(config.get("macd_slow", 26)),
-        macd_signal=int(config.get("macd_signal", 9)),
-        kdj_period=int(config.get("kdj_period", 9)),
-        kdj_signal_period=int(config.get("kdj_signal_period", 3)),
-    )
-    last = ind.iloc[-1]
-    signal = classic_generate_signal(
-        last,
-        rsi_oversold=float(config.get("rsi_oversold", 30)),
-        rsi_overbought=float(config.get("rsi_overbought", 70)),
-        use_boll=bool(config.get("use_boll", True)),
-        use_rsi=bool(config.get("use_rsi", True)),
-        use_ma=bool(config.get("use_ma", True)),
-        use_macd=bool(config.get("use_macd", False)),
-        use_kdj=bool(config.get("use_kdj", False)),
-        kdj_overbought=float(config.get("kdj_overbought", 80)),
-        kdj_oversold=float(config.get("kdj_oversold", 20)),
-        min_signal_score=int(config.get("min_signal_score", 3)),
-    )
-    signal = classic_apply_entry_filters(
-        signal,
-        last,
-        trend_filter_enabled=bool(config.get("classic_trend_filter_enabled", False)),
-    )
-    return signal, None
 
 
-def _run_turtle_signal(config: dict[str, Any], df, last_row) -> tuple[str | None, dict[str, Any] | None]:
-    """Run turtle strategy and return (signal, extra_meta)."""
-    data = turtle_prepare_signals(df, config)
-    last = data.iloc[-1]
-    raw_signal = last.get("signal")
-    atr = float(last["atr"]) if not (last.get("atr") is None or str(last.get("atr")) == "nan") else 0.0
-    regime = last.get("regime", "turtle")
-    adx = float(last["adx"]) if not (last.get("adx") is None or str(last.get("adx")) == "nan") else 0.0
-    rsi = float(last["rsi"]) if not (last.get("rsi") is None or str(last.get("rsi")) == "nan") else 0.0
-
-    signal = None
-    if raw_signal in ("long", "short"):
-        signal = raw_signal
-    elif raw_signal in ("exit_long", "exit_short"):
-        signal = raw_signal
-
-    extra = {"atr": atr, "turtle_signal": raw_signal, "regime": regime, "adx": adx, "rsi": rsi}
-    return signal, extra
 
 
-def _run_macd_signal(config: dict[str, Any], df, last_row) -> tuple[str | None, dict[str, Any] | None]:
-    """Run MACD trend/divergence strategy and return (signal, extra_meta)."""
-    data = macd_prepare_signals(df, config)
-    last = data.iloc[-1]
-    raw_signal = last.get("signal")
-    signal_source = last.get("signal_source")
-
-    signal = raw_signal if raw_signal in ("long", "short") else None
-
-    extra: dict[str, Any] = {"signal_source": signal_source}
-    lookback = int(config.get("macd_breakout_lookback", 20))
-    trailing_pct = float(config.get("macd_trailing_stop_pct", 2.0)) / 100.0
-
-    if signal == "long":
-        # best_price = 最高价（用于跟踪止损的锚点）
-        best_price = float(df["high"].iloc[-lookback:].max())
-        extra["best_price"] = best_price
-        extra["stop_loss_price"] = best_price * (1 - trailing_pct)
-    elif signal == "short":
-        best_price = float(df["low"].iloc[-lookback:].min())
-        extra["best_price"] = best_price
-        extra["stop_loss_price"] = best_price * (1 + trailing_pct)
-
-    return signal, extra
 
 
 def _run_ifvg_signal(config: dict[str, Any], df, last_row) -> tuple[str | None, dict[str, Any] | None]:
@@ -148,65 +61,6 @@ def _run_ifvg_signal(config: dict[str, Any], df, last_row) -> tuple[str | None, 
     return ifvg_generate_signal(df, config)
 
 
-def _compute_trailing_stop(
-    config: dict[str, Any],
-    df,
-    existing,
-) -> float | None:
-    """Compute the dynamic trailing stop for a MACD trend position.
-
-    Tracks best_price (highest high for long / lowest low for short) since entry.
-    Applies a decay coefficient that tightens the trailing % as the position ages:
-        effective_pct = trailing_pct * max(decay_floor, decay_base ^ bars_held)
-
-    Only moves in the favorable direction (tightens, never loosens).
-    """
-    trailing_pct = float(config.get("macd_trailing_stop_pct", 2.0)) / 100.0
-    decay_base = float(config.get("macd_trailing_decay_base", 0.98))
-    decay_floor = float(config.get("macd_trailing_decay_floor", 0.3))
-    entry_price = float(existing.entry_price)
-    current_stop = getattr(existing, "stop_loss_price", None) or 0.0
-
-    # ── Update best_price from latest candle ──
-    best = getattr(existing, "best_price", 0.0) or 0.0
-    bars_held = getattr(existing, "trailing_bars_held", 0) or 0
-
-    last_high = float(df["high"].iloc[-1]) if len(df) > 0 else 0.0
-    last_low = float(df["low"].iloc[-1]) if len(df) > 0 else 0.0
-
-    if existing.side == "long":
-        if best <= 0:
-            best = float(df["high"].max())
-        else:
-            best = max(best, last_high)
-    else:
-        if best <= 0:
-            best = float(df["low"].min())
-        else:
-            best = min(best, last_low)
-
-    # Persist updated tracking fields on the position object
-    existing.best_price = best
-    existing.trailing_bars_held = bars_held + 1
-
-    # ── Decay coefficient: trailing tightens over time ──
-    decay = max(decay_floor, decay_base ** bars_held)
-    effective_pct = trailing_pct * decay
-
-    # ── Compute new stop ──
-    if existing.side == "long":
-        new_stop = best * (1 - effective_pct)
-        # Breakeven floor: never below entry
-        new_stop = max(new_stop, entry_price * 0.995)
-        if current_stop > 0:
-            new_stop = max(new_stop, current_stop)
-        return new_stop
-    else:
-        new_stop = best * (1 + effective_pct)
-        new_stop = min(new_stop, entry_price * 1.005)
-        if current_stop > 0:
-            new_stop = min(new_stop, current_stop)
-        return new_stop
 
 
 def _should_block_reverse_signal(config: dict[str, Any], existing, signal: str | None, price: float) -> bool:
@@ -225,42 +79,6 @@ def _should_block_reverse_signal(config: dict[str, Any], existing, signal: str |
     return move_ratio < threshold
 
 
-def _classic_entry_cooldown_guard(config: dict[str, Any], symbol: str, timeframe: str) -> dict[str, Any] | None:
-    cooldown_bars = int(config.get("classic_cooldown_bars", 0) or 0)
-    if cooldown_bars <= 0:
-        return None
-
-    cooldown_seconds = cooldown_bars * TIMEFRAME_SECONDS.get(str(timeframe), 900)
-    if cooldown_seconds <= 0:
-        return None
-
-    now = datetime.utcnow()
-    # 日志按时间追加保存，冷却判断必须以最近一次平仓为准。
-    for entry in reversed(load_logs(limit=100)):
-        result = entry.get("result")
-        if not isinstance(result, dict):
-            continue
-        if result.get("symbol") != symbol or result.get("action") != "close":
-            continue
-        ts_raw = entry.get("ts") or entry.get("timestamp")
-        if not ts_raw:
-            continue
-        try:
-            closed_at = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).replace(tzinfo=None)
-        except (TypeError, ValueError):
-            continue
-        elapsed = now - closed_at
-        remaining = timedelta(seconds=cooldown_seconds) - elapsed
-        if remaining.total_seconds() > 0:
-            return {
-                "blocked": True,
-                "reason": "classic_entry_cooldown",
-                "cooldown_bars": cooldown_bars,
-                "remaining_seconds": round(remaining.total_seconds(), 3),
-                "last_close_at": str(ts_raw),
-            }
-        return None
-    return None
 
 
 
@@ -443,7 +261,7 @@ def run_strategy_cycle(config: dict[str, Any]) -> dict[str, Any]:
     data_source = config.get("data_source", "gate")
     fee_rate = float(config.get("fee_rate", 0.00015))
     slippage_rate = float(config.get("slippage_rate", 0.0001))
-    strategy_type = config.get("strategy_type", "classic")
+    strategy_type = config.get("strategy_type", "ict")
     direction_mode = str(config.get("direction_mode", "auto"))
     broker = get_broker(trade_mode)
 
@@ -626,7 +444,7 @@ def _run_single_symbol_cycle(
             fvg_tolerance_pct=fvg_tolerance_pct,
         )
 
-    # ---- 经典 / 海龟：单 timeframe ----
+    # ---- IFVG：单 timeframe ----
     else:
         if pre_fetched_data:
             df = pre_fetched_data["df"]
@@ -652,14 +470,7 @@ def _run_single_symbol_cycle(
         candle_high = float(last_row["high"])
         candle_low = float(last_row["low"])
 
-        if strategy_type == "turtle":
-            signal, extra_meta = _run_turtle_signal(config, df, last_row)
-        elif strategy_type == "macd_trend":
-            signal, extra_meta = _run_macd_signal(config, df, last_row)
-        elif strategy_type == "ifvg":
-            signal, extra_meta = _run_ifvg_signal(config, df, last_row)
-        else:
-            signal, extra_meta = _run_classic_signal(config, df, last_row)
+        signal, extra_meta = _run_ifvg_signal(config, df, last_row)
 
     original_signal = signal
     signal, direction_guard = _apply_direction_mode(signal, direction_mode)
@@ -722,54 +533,7 @@ def _run_single_symbol_cycle(
             notify_close(symbol, existing.side, close_result.get("execution_price", price), existing.qty, close_result.get("pnl", 0), "reverse_signal")
         existing = None
 
-    if strategy_type == "turtle" and existing is not None:
-        turtle_sig = (extra_meta or {}).get("turtle_signal")
-        should_exit = (existing.side == "long" and turtle_sig == "exit_long") or (existing.side == "short" and turtle_sig == "exit_short")
-        if should_exit:
-            if dry_run:
-                return {
-                    "ok": True,
-                    "dry_run": True,
-                    "symbol": symbol,
-                    "action": "would_close",
-                    "close_reason": "turtle_exit",
-                    "signal": turtle_sig,
-                    "price": price,
-                    "existing_position": {
-                        "side": existing.side,
-                        "qty": getattr(existing, "qty", None),
-                        "entry_price": getattr(existing, "entry_price", None),
-                    },
-                    "guard": guard,
-                    "market_data": market_meta,
-                }
-            result = broker.close_position(
-                symbol, price, source="runner",
-                meta={"runner": True, "strategy_type": strategy_type, "close_reason": "turtle_exit", "turtle_signal": turtle_sig},
-            )
-            if config.get("trade_mode") == "live" and result.get("ok"):
-                notify_close(symbol, existing.side, result.get("execution_price", price), existing.qty, result.get("pnl", 0), "turtle_exit")
-            return {
-                "ok": True, "symbol": symbol, "action": "close", "close_reason": "turtle_exit",
-                "signal": turtle_sig, "price": price, "result": result, "guard": guard, "market_data": market_meta,
-            }
-
     if signal in ("long", "short") and existing is None:
-        if strategy_type == "classic":
-            cooldown_guard = _classic_entry_cooldown_guard(config, symbol, timeframe)
-            if cooldown_guard:
-                return {
-                    "ok": True,
-                    "symbol": symbol,
-                    "action": "skip_entry_cooldown",
-                    "reason": "classic_entry_cooldown",
-                    "signal": signal,
-                    "price": price,
-                    "cooldown_guard": cooldown_guard,
-                    "guard": guard,
-                    "market_data": market_meta,
-                }
-
         liquidation_guard = validate_stop_loss_against_liquidation(leverage, stop_loss_pct)
         if not liquidation_guard["ok"]:
             detail = _build_liquidation_guard_message(
@@ -794,39 +558,9 @@ def _run_single_symbol_cycle(
                 "market_data": market_meta,
             }
 
-        if strategy_type == "turtle" and extra_meta and extra_meta.get("atr", 0) > 0:
-            atr = extra_meta["atr"]
-            sl_mult = float(config.get("turtle_sl_atr_multiplier", 2.0))
-            tp_mult = float(config.get("turtle_tp_atr_multiplier", 3.0))
-            if signal == "long":
-                sl_price = price - sl_mult * atr
-                tp_price = price + tp_mult * atr
-            else:
-                sl_price = price + sl_mult * atr
-                tp_price = price - tp_mult * atr
-            sizing = build_risk_sized_order(
-                side=signal, account_equity=broker.equity, entry_price=price,
-                leverage=leverage, risk_per_trade_pct=risk_per_trade_pct,
-                stop_loss_pct=stop_loss_pct, take_profit_pct=take_profit_pct,
-                allocated_margin_cap=allocated_margin,
-            )
-            sizing["stop_loss_price"] = sl_price
-            sizing["take_profit_price"] = tp_price
-        elif strategy_type in ("ict", "ifvg") and extra_meta and extra_meta.get("stop_loss_price"):
+        if strategy_type in ("ict", "ifvg") and extra_meta and extra_meta.get("stop_loss_price"):
             sl_price = extra_meta["stop_loss_price"]
             tp_price = extra_meta["take_profit_price"]
-            sizing = build_risk_sized_order(
-                side=signal, account_equity=broker.equity, entry_price=price,
-                leverage=leverage, risk_per_trade_pct=risk_per_trade_pct,
-                stop_loss_pct=stop_loss_pct, take_profit_pct=take_profit_pct,
-                allocated_margin_cap=allocated_margin,
-            )
-            sizing["stop_loss_price"] = sl_price
-            sizing["take_profit_price"] = tp_price
-        elif strategy_type == "macd_trend" and extra_meta and extra_meta.get("stop_loss_price"):
-            sl_price = extra_meta["stop_loss_price"]
-            # No fixed take-profit — trailing stop handles exit
-            tp_price = price * 100 if signal == "long" else price * 0.001
             sizing = build_risk_sized_order(
                 side=signal, account_equity=broker.equity, entry_price=price,
                 leverage=leverage, risk_per_trade_pct=risk_per_trade_pct,
@@ -907,8 +641,7 @@ def _run_single_symbol_cycle(
                 "risk_per_trade_pct": risk_per_trade_pct, "explicit_qty": explicit_qty,
                 "stop_loss_pct": stop_loss_pct, "stop_loss_price": sizing["stop_loss_price"],
                 "take_profit_pct": take_profit_pct, "take_profit_price": sizing["take_profit_price"],
-                **({"atr": extra_meta.get("atr"), "turtle_signal": extra_meta.get("turtle_signal")} if extra_meta and strategy_type == "turtle" else {}),
-                **({"ict_signal": extra_meta.get("ict_signal"), "trend_4h": extra_meta.get("trend_4h"), "fvg_top": extra_meta.get("fvg_top"), "fvg_bottom": extra_meta.get("fvg_bottom")} if extra_meta and strategy_type == "ict" else {}),
+                    **({"ict_signal": extra_meta.get("ict_signal"), "trend_4h": extra_meta.get("trend_4h"), "fvg_top": extra_meta.get("fvg_top"), "fvg_bottom": extra_meta.get("fvg_bottom")} if extra_meta and strategy_type == "ict" else {}),
                 **({"ifvg_signal": extra_meta.get("ifvg_signal"), "ifvg_bias": extra_meta.get("ifvg_bias"), "ifvg_top": extra_meta.get("ifvg_top"), "ifvg_bottom": extra_meta.get("ifvg_bottom"), "ifvg_session": extra_meta.get("ifvg_session")} if extra_meta and strategy_type == "ifvg" else {}),
             },
             fee_rate=fee_rate, slippage_rate=slippage_rate,
@@ -917,11 +650,6 @@ def _run_single_symbol_cycle(
         action = "open" if result.get("ok") else "rejected"
         logger.info("[%s] %s %s @ %s (margin=%.0f, sl=%.1f)", symbol, action, signal, price, effective_allocated_margin, sizing["stop_loss_price"])
 
-        # MACD 趋势策略：开仓后初始化 best_price 跟踪
-        if result.get("ok") and strategy_type == "macd_trend" and extra_meta and extra_meta.get("best_price"):
-            new_pos = next((p for p in broker.positions if p.symbol == symbol), None)
-            if new_pos is not None:
-                new_pos.best_price = float(extra_meta["best_price"])
         if trade_mode == "live" and str(result.get("error", "")).startswith("stop_loss_order_failed"):
             halt_reason = "实盘止损挂单失败，系统已尝试保护性平仓，请人工确认后再恢复机器人"
             save_runner_state({
@@ -958,20 +686,6 @@ def _run_single_symbol_cycle(
             )
         )
         stop_loss_price, take_profit_price = _extract_position_targets(existing, stop_loss_pct, take_profit_pct, broker=broker)
-
-        # MACD 趋势策略：动态跟踪止损
-        if strategy_type == "macd_trend":
-            trailing_stop = _compute_trailing_stop(config, df, existing)
-            if trailing_stop is not None:
-                stop_loss_price = trailing_stop
-            # MACD 策略不使用固定止盈，用一个极值代替
-            if existing.side == "long":
-                take_profit_price = price * 100
-            else:
-                take_profit_price = price * 0.001
-            # best_price/bars_held 已更新，需要持久化
-            if not dry_run:
-                broker._persist()
 
         # 实盘：同步更新交易所端止损单
         if not dry_run and trade_mode == "live" and stop_loss_price and stop_loss_price > 0:

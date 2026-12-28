@@ -27,7 +27,7 @@ class StrategyConfig(BaseModel):
     symbol: Symbol = "BTC_USDT"
     symbols: list[Symbol] | None = None
     timeframe: Timeframe = "15m"
-    strategy_type: Literal["classic", "turtle", "ict", "ifvg", "macd_trend"] = "classic"
+    strategy_type: Literal["ict", "ifvg"] = "ict"
     leverage: int = Field(default=5, ge=1, le=150)
     use_boll: bool = True
     boll_period: int = Field(default=20, ge=5, le=200)

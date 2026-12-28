@@ -139,9 +139,9 @@ class TestStrategySignalChain(unittest.TestCase):
         mock_df = generate_mock_ohlcv("BTC_USDT", "15m", periods=100)
 
         if isinstance(signal, list):
-            mock_signal = patch("app.services.strategy_runner._run_classic_signal", side_effect=[(s, None) for s in signal])
+            mock_signal = patch("app.services.strategy_runner._run_ifvg_signal", side_effect=[(s, None) for s in signal])
         else:
-            mock_signal = patch("app.services.strategy_runner._run_classic_signal", return_value=(signal, None))
+            mock_signal = patch("app.services.strategy_runner._run_ifvg_signal", return_value=(signal, None))
 
         with patch("app.services.strategy_runner.get_ohlcv", return_value=(mock_df, {"actual_source": "mock"})), \
              mock_signal, \
@@ -152,7 +152,7 @@ class TestStrategySignalChain(unittest.TestCase):
              }):
             return _run_single_symbol_cycle(
                 symbol="BTC_USDT",
-                config={"strategy_type": "classic", "stop_loss_pct": 0.02, "take_profit_pct": 0.04,
+                config={"strategy_type": "ifvg", "stop_loss_pct": 0.02, "take_profit_pct": 0.04,
                         "churn_guard_enabled": False},
                 guard={"allowed": True},
                 timeframe="15m",
@@ -164,7 +164,7 @@ class TestStrategySignalChain(unittest.TestCase):
                 data_source="mock",
                 fee_rate=0.001,
                 slippage_rate=0.0005,
-                strategy_type="classic",
+                strategy_type="ifvg",
                 broker=broker,
             )
 
@@ -241,7 +241,7 @@ class TestRunnerGuardIntegration(unittest.TestCase):
         }), patch("app.services.strategy_runner.load_runner_state", return_value={}), \
              patch("app.services.strategy_runner.save_runner_state"), \
              patch("app.services.strategy_runner.append_log"):
-            result = run_strategy_cycle({"symbol": "BTC_USDT", "strategy_type": "classic"})
+            result = run_strategy_cycle({"symbol": "BTC_USDT", "strategy_type": "ifvg"})
             self.assertFalse(result["ok"])
             self.assertEqual(result["action"], "halted")
             self.assertEqual(result["reason"], "max_consecutive_losses")
