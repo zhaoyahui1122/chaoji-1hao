@@ -65,7 +65,7 @@ class BacktestResult:
 
 
 class SimpleBacktester:
-    def __init__(self, initial_balance: float = 1000):
+    def __init__(self, initial_balance: float = 10000):
         self.initial_balance = initial_balance
 
     @staticmethod
@@ -280,7 +280,7 @@ class SimpleBacktester:
                         risk_per_trade_pct=risk_per_trade_pct,
                         stop_loss_pct=sl_distance / entry_price if entry_price > 0 else 0.02,
                         take_profit_pct=abs(take_profit - entry_price) / entry_price if entry_price > 0 else 0.04,
-                        allocated_margin_cap=None,
+                        allocated_margin_cap=min(balance * 0.10, balance * 2.0 / max(int(config.get("leverage", 1)), 1)),
                     )
                     qty = sizing["qty"]
                     if qty > 0:
@@ -344,7 +344,7 @@ class SimpleBacktester:
                     risk_per_trade_pct=risk_per_trade_pct,
                     stop_loss_pct=max(stop_loss_pct, 0.0001),
                     take_profit_pct=max(take_profit_pct, 0.0001),
-                    allocated_margin_cap=None,
+                    allocated_margin_cap=min(balance * 0.10, balance * 2.0 / max(int(config.get("leverage", 1)), 1)),
                 )
                 qty = sizing["qty"]
                 if qty > 0:

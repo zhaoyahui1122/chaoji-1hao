@@ -14,7 +14,7 @@ logger = get_logger(__name__)
 from app.services.gate_market_data import fetch_gate_futures_ticker
 from app.services.runner_state_store import load_runner_state, save_runner_state
 from app.services.strategy_runner import _extract_position_targets, run_strategy_cycle
-from app.services.strategy_store import load_strategy_config
+from app.services.strategy_store import load_strategy_config, load_strategy_slots
 
 RUNNER_THREAD: threading.Thread | None = None
 RUNNER_STOP = threading.Event()
@@ -35,6 +35,15 @@ def _build_runtime_config() -> dict[str, Any]:
         config = dict(last_config)
     else:
         config = load_strategy_config(StrategyConfig().model_dump())
+    # 槽位配置优先：启用中且策略类型匹配的槽位覆盖 last_config，避免杠杆等参数不一致
+    try:
+        for slot in load_strategy_slots():
+            slot_cfg = slot.get("config", {}) if isinstance(slot, dict) else {}
+            if slot_cfg.get("enabled") and slot_cfg.get("strategy_type") == config.get("strategy_type", "ict"):
+                config.update({k: v for k, v in slot_cfg.items() if k != "enabled"})
+                break
+    except Exception:
+        pass
     config["data_source"] = "gate"
     selected_symbols = state.get("selected_symbols")
     if selected_symbols:

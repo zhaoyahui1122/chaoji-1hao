@@ -72,6 +72,10 @@ def place_order(payload: PlaceOrderRequest):
     explicit_qty = payload.qty
     effective_allocated_margin = payload.allocated_margin
     extra_meta = {}
+    if payload.take_profit_pct is not None:
+        extra_meta["take_profit_pct"] = payload.take_profit_pct
+    if payload.stop_loss_pct is not None:
+        extra_meta["stop_loss_pct"] = payload.stop_loss_pct
 
     if explicit_qty is None and payload.risk_per_trade_pct is not None and payload.stop_loss_pct is not None and payload.take_profit_pct is not None:
         sizing = build_risk_sized_order(

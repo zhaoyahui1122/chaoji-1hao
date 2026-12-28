@@ -35,7 +35,7 @@ class RunnerRequest(BaseModel):
     data_source: DataSource = "gate"
     trade_mode: TradeMode = "paper"
     direction_mode: DirectionMode = "auto"
-    leverage: int = Field(default=5, ge=1, le=100)
+    leverage: int = Field(default=20, ge=1, le=100)
     allocated_margin: float = Field(default=1000, gt=0)
 
     # Classic strategy params
@@ -82,9 +82,9 @@ class RunnerRequest(BaseModel):
     ifvg_fvg_lookback: int = Field(default=80, ge=10, le=300)
     ifvg_min_fvg_width_pct: float = Field(default=0.0002, ge=0.0, le=0.01)
     ifvg_bias_ema_period: int = Field(default=20, ge=5, le=200)
-    ifvg_session: Literal["any", "asia", "london", "new_york_am"] = "new_york_am"
-    ifvg_require_bias: bool = Field(default=True)
-    ifvg_one_shot_per_session: bool = Field(default=True)
+    ifvg_session: Literal["any", "asia", "london", "new_york_am"] = "any"
+    ifvg_require_bias: bool = Field(default=False)
+    ifvg_one_shot_per_session: bool = Field(default=False)
 
     # MACD trend strategy params
     macd_trend_enabled: bool = True

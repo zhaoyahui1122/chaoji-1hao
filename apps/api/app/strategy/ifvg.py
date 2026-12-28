@@ -87,7 +87,7 @@ def generate_signal(df: pd.DataFrame, config: dict[str, Any]) -> tuple[str | Non
     if df is None or len(df) < 30:
         return None, {"ifvg_signal": None, "ifvg_status": "not_enough_data"}
 
-    session = str(config.get("ifvg_session", "new_york_am"))
+    session = str(config.get("ifvg_session", "any"))
     ts = df.iloc[-1].get("timestamp", df.index[-1])
     if not _session_allows_entry(ts, session):
         return None, {"ifvg_signal": None, "ifvg_status": "outside_session", "ifvg_session": session}
@@ -95,7 +95,7 @@ def generate_signal(df: pd.DataFrame, config: dict[str, Any]) -> tuple[str | Non
     risk_reward = float(config.get("ifvg_risk_reward", 1.5))
     lookback = int(config.get("ifvg_fvg_lookback", 80))
     min_width_pct = float(config.get("ifvg_min_fvg_width_pct", 0.0002))
-    require_bias = bool(config.get("ifvg_require_bias", True))
+    require_bias = bool(config.get("ifvg_require_bias", False))
     ema_period = int(config.get("ifvg_bias_ema_period", 20))
 
     bias = _market_bias(df, ema_period=ema_period)

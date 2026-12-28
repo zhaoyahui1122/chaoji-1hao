@@ -28,7 +28,7 @@ class StrategyConfig(BaseModel):
     symbols: list[Symbol] | None = None
     timeframe: Timeframe = "15m"
     strategy_type: Literal["ict", "ifvg"] = "ict"
-    leverage: int = Field(default=5, ge=1, le=150)
+    leverage: int = Field(default=20, ge=1, le=150)
     use_boll: bool = True
     boll_period: int = Field(default=20, ge=5, le=200)
     boll_std: float = Field(default=2.0, ge=0.5, le=5.0)
@@ -66,9 +66,9 @@ class StrategyConfig(BaseModel):
     ifvg_fvg_lookback: int = Field(default=80, ge=10, le=300)
     ifvg_min_fvg_width_pct: float = Field(default=0.0002, ge=0.0, le=0.01)
     ifvg_bias_ema_period: int = Field(default=20, ge=5, le=200)
-    ifvg_session: Literal["any", "asia", "london", "new_york_am"] = "new_york_am"
-    ifvg_require_bias: bool = Field(default=True)
-    ifvg_one_shot_per_session: bool = Field(default=True)
+    ifvg_session: Literal["any", "asia", "london", "new_york_am"] = "any"
+    ifvg_require_bias: bool = Field(default=False)
+    ifvg_one_shot_per_session: bool = Field(default=False)
     macd_trend_enabled: bool = True
     macd_divergence_enabled: bool = True
     macd_signal_expiry: int = Field(default=20, ge=3, le=100)
