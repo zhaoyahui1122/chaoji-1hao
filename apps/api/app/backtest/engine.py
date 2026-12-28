@@ -114,15 +114,15 @@ class SimpleBacktester:
         ts_15m = pd.to_datetime(df_15m["timestamp"], unit="s", errors="coerce").fillna(pd.to_datetime(df_15m["timestamp"])).astype(str)
 
         for fvg in fvg_list:
-            fvg["time"] = str(pd.to_datetime(fvg["time"], unit="s", errors="coerce") if isinstance(fvg["time"], (int, float)) else pd.to_datetime(fvg["time"]))
+            fvg["time"] = str(pd.to_datetime(fvg["time"], unit="s", errors="coerce") if not isinstance(fvg["time"], str) else pd.to_datetime(fvg["time"]))
         for eng in eng_list:
-            eng["time"] = str(pd.to_datetime(eng["time"], unit="s", errors="coerce") if isinstance(eng["time"], (int, float)) else pd.to_datetime(eng["time"]))
+            eng["time"] = str(pd.to_datetime(eng["time"], unit="s", errors="coerce") if not isinstance(eng["time"], str) else pd.to_datetime(eng["time"]))
 
         # 4h 趋势 → 15m bar 映射
         trend_at_bar: list[str] = []
         j = 0
         for i in range(len(df_15m)):
-            while j + 1 < len(ts_4h) and ts_4h.iloc[j + 1] <= ts_15m.iloc[i]:
+            while j + 1 < len(ts_4h) and str(pd.to_datetime(ts_4h.iloc[j + 1]) + pd.Timedelta(hours=4) - pd.Timedelta(minutes=15)) <= ts_15m.iloc[i]:
                 j += 1
             trend_at_bar.append(trend_list[j] if j < len(trend_list) else "neutral")
 
@@ -137,8 +137,9 @@ class SimpleBacktester:
         # FVG → 15m bar 索引映射
         fvg_time_to_bar: dict[str, int] = {}
         for fvg in fvg_list:
+            avail = str(pd.to_datetime(fvg["time"]) + pd.Timedelta(hours=2) - pd.Timedelta(minutes=15))
             for idx in range(len(df_15m)):
-                if ts_15m.iloc[idx] >= fvg["time"]:
+                if ts_15m.iloc[idx] >= avail:
                     fvg_time_to_bar[fvg["time"]] = idx
                     break
 
@@ -159,6 +160,8 @@ class SimpleBacktester:
         last_entry_bar = -999
         min_gap = int(config.get("ict_min_bars_between_trades", 4))
         k = 0  # 1h bar pointer
+        pending = None  # signal at bar close, filled at next bar open
+        funding_rate_8h = float(config.get('funding_rate_8h', 0.0001))
 
         for i in range(len(df_15m)):
             row = df_15m.iloc[i]
@@ -170,20 +173,74 @@ class SimpleBacktester:
             while k + 1 < len(ts_1h) and ts_1h.iloc[k + 1] <= ts:
                 k += 1
 
+            # === 待成交信号：下一根K线开盘成交 ===
+            if pending is not None and pending["bar"] == i and position is None:
+                open_price = float(row.get("open", price))
+                entry_price = self._apply_slippage(pending["side"], open_price, slippage_rate, is_close=False)
+                stop_loss = pending["stop_loss"]
+                sl_distance = abs(entry_price - stop_loss)
+                valid = sl_distance > 0 and ((pending["side"] == "long" and entry_price > stop_loss) or (pending["side"] == "short" and entry_price < stop_loss))
+                if valid:
+                    take_profit = entry_price + sl_distance * risk_reward if pending["side"] == "long" else entry_price - sl_distance * risk_reward
+                    sizing = build_risk_sized_order(
+                        side=pending["side"], account_equity=balance, entry_price=entry_price,
+                        leverage=int(config.get("leverage", 1)), risk_per_trade_pct=risk_per_trade_pct,
+                        stop_loss_pct=sl_distance / entry_price, take_profit_pct=abs(take_profit - entry_price) / entry_price,
+                        allocated_margin_cap=min(balance * 0.10, balance * 2.0 / max(int(config.get("leverage", 1)), 1)),
+                    )
+                    qty = sizing["qty"]
+                    if qty > 0:
+                        entry_fee = self._calc_fee(entry_price * qty, fee_rate)
+                        balance -= entry_fee
+                        position = {"side": pending["side"], "entry_time": ts, "entry_price": entry_price,
+                            "entry_fee": entry_fee, "entry_slippage": entry_price - open_price if pending["side"] == "long" else open_price - entry_price,
+                            "qty": qty, "stop_price": stop_loss, "take_profit_price": take_profit,
+                            "partial_done": False, "realized": 0.0, "funding": 0.0,
+                            "next_funding_ts": (pd.to_datetime(ts).timestamp() // (8 * 3600) + 1) * 8 * 3600}
+                        last_entry_bar = i
+                pending = None
+
+            # === 资金费率（固定0.01%/8h估算，持仓方支付） ===
+            if position is not None and pd.to_datetime(ts).timestamp() >= position.get("next_funding_ts", float("inf")):
+                funding = position["qty"] * price * funding_rate_8h
+                balance -= funding
+                position["funding"] = position.get("funding", 0.0) + funding
+                position["next_funding_ts"] += 8 * 3600
+
             # === 持仓管理 ===
-            if position is not None:
+            if position is not None and position["entry_time"] != ts:
                 exit_reason = None
+                trigger = price
                 is_long = position["side"] == "long"
+                candle_high = float(row.get("high", price))
+                candle_low = float(row.get("low", price))
+                # 分批止盈：1.5R平一半 + 止损推保本（同根K线先触止损则不分批）
+                if not position.get("partial_done"):
+                    dist = abs(position["entry_price"] - position["stop_price"])
+                    p1 = position["entry_price"] + 1.5 * dist if is_long else position["entry_price"] - 1.5 * dist
+                    sl_hit = candle_low <= position["stop_price"] if is_long else candle_high >= position["stop_price"]
+                    p1_hit = candle_high >= p1 if is_long else candle_low <= p1
+                    if p1_hit and not sl_hit and dist > 0:
+                        q = position["qty"] / 2
+                        xp = self._apply_slippage(position["side"], p1, slippage_rate, is_close=True)
+                        gross = (xp - position["entry_price"]) * q if is_long else (position["entry_price"] - xp) * q
+                        fee = self._calc_fee(xp * q, fee_rate)
+                        balance += gross - fee
+                        position["realized"] = position.get("realized", 0.0) + gross - fee
+                        position["qty"] -= q
+                        position["partial_done"] = True
+                        position["stop_price"] = position["entry_price"]
                 if is_long:
-                    if price <= position["stop_price"]:
-                        exit_reason = "stop_loss"
-                    elif price >= position["take_profit_price"]:
-                        exit_reason = "take_profit"
+                    if candle_low <= position["stop_price"]:
+                        exit_reason, trigger = "stop_loss", position["stop_price"]
+                    elif candle_high >= position["take_profit_price"]:
+                        exit_reason, trigger = "take_profit", position["take_profit_price"]
                 else:
-                    if price >= position["stop_price"]:
-                        exit_reason = "stop_loss"
-                    elif price <= position["take_profit_price"]:
-                        exit_reason = "take_profit"
+                    if candle_high >= position["stop_price"]:
+                        exit_reason, trigger = "stop_loss", position["stop_price"]
+                    elif candle_low <= position["take_profit_price"]:
+                        exit_reason, trigger = "take_profit", position["take_profit_price"]
+                price = trigger
 
                 if exit_reason:
                     if is_long:
@@ -194,7 +251,7 @@ class SimpleBacktester:
                         gross_pnl = (position["entry_price"] - exit_price) * position["qty"]
                     exit_fee = self._calc_fee(exit_price * position["qty"], fee_rate)
                     total_fee = position["entry_fee"] + exit_fee
-                    pnl = gross_pnl - total_fee
+                    pnl = position.get('realized', 0.0) + gross_pnl - total_fee - position.get('funding', 0.0)
                     pnl_pct = pnl / balance if balance > 0 else 0
                     balance += gross_pnl - exit_fee
                     trades.append(BacktestTrade(
@@ -221,7 +278,7 @@ class SimpleBacktester:
 
             # === 开仓信号 ===
             # FVG驱动逻辑：当前价格在FVG区域附近 → 查找确认吞没 → 入场
-            if position is None and i > cooldown_until and (i - last_entry_bar) >= min_gap:
+            if position is None and pending is None and i > cooldown_until and (i - last_entry_bar) >= min_gap:
                 tol = price * fvg_tolerance_pct
                 for fvg in reversed(fvg_list):
                     fvg_bar_idx = fvg_time_to_bar.get(fvg["time"], -1)
@@ -258,46 +315,12 @@ class SimpleBacktester:
                     if not found_eng:
                         continue
 
-                    # 入场、止损、止盈
-                    entry_price = self._apply_slippage(signal_dir, price, slippage_rate, is_close=False)
-                    if signal_dir == "long":
-                        stop_loss = fvg["bottom"]
-                        sl_distance = entry_price - stop_loss
-                        take_profit = entry_price + sl_distance * risk_reward
-                    else:
-                        stop_loss = fvg["top"]
-                        sl_distance = stop_loss - entry_price
-                        take_profit = entry_price - sl_distance * risk_reward
-
-                    if sl_distance <= 0:
+                    # 入场：信号在当根收盘成立，下一根开盘成交
+                    stop_loss = fvg["bottom"] if signal_dir == "long" else fvg["top"]
+                    if abs(price - stop_loss) <= 0:
                         continue
-
-                    sizing = build_risk_sized_order(
-                        side=signal_dir,
-                        account_equity=balance,
-                        entry_price=entry_price,
-                        leverage=int(config.get("leverage", 1)),
-                        risk_per_trade_pct=risk_per_trade_pct,
-                        stop_loss_pct=sl_distance / entry_price if entry_price > 0 else 0.02,
-                        take_profit_pct=abs(take_profit - entry_price) / entry_price if entry_price > 0 else 0.04,
-                        allocated_margin_cap=min(balance * 0.10, balance * 2.0 / max(int(config.get("leverage", 1)), 1)),
-                    )
-                    qty = sizing["qty"]
-                    if qty > 0:
-                        entry_fee = self._calc_fee(entry_price * qty, fee_rate)
-                        balance -= entry_fee
-                        position = {
-                            "side": signal_dir,
-                            "entry_time": ts,
-                            "entry_price": entry_price,
-                            "entry_fee": entry_fee,
-                            "entry_slippage": entry_price - price if signal_dir == "long" else price - entry_price,
-                            "qty": qty,
-                            "stop_price": stop_loss,
-                            "take_profit_price": take_profit,
-                        }
-                        last_entry_bar = i
-                        break  # 一次只开一个仓位
+                    pending = {"bar": i + 1, "side": signal_dir, "stop_loss": stop_loss}
+                    break
 
             # === 权益曲线 ===
             unrealized = 0.0
@@ -393,7 +416,7 @@ class SimpleBacktester:
                 if exit_reason:
                     exit_fee = self._calc_fee(exit_price * position["qty"], fee_rate)
                     total_fee = position["entry_fee"] + exit_fee
-                    pnl = gross_pnl - total_fee
+                    pnl = position.get('realized', 0.0) + gross_pnl - total_fee - position.get('funding', 0.0)
                     pnl_pct = pnl / balance if balance > 0 else 0
                     balance += gross_pnl - exit_fee
                     trades.append(

@@ -669,12 +669,6 @@ def _run_single_symbol_cycle(
             "result": result, "guard": guard, "market_data": market_meta,
         }
 
-    if signal in ("long", "short") and existing is not None and existing.side == signal:
-        return {
-            "ok": True, "symbol": symbol, "action": "skip_same_side", "signal": signal, "price": price,
-            "guard": guard, "market_data": market_meta,
-        }
-
     if existing is not None:
         mark_result = (
             {"ok": True, "symbol": symbol, "mark_price": price, "dry_run": True}
@@ -693,6 +687,20 @@ def _run_single_symbol_cycle(
                 broker.update_stop_loss(symbol, stop_loss_price)
             except Exception:
                 pass  # non-blocking
+
+        # 分批止盈（ICT）：1.5R平一半+推保本，只做一次（以partial_close订单为标记）
+        if strategy_type == "ict" and not dry_run and trade_mode == "paper":
+            already_partial = any(o.position_id == existing.position_id and o.event_type == "partial_close" for o in broker.orders)
+            dist = abs(existing.entry_price - stop_loss_price)
+            if not already_partial and dist > 0:
+                p1 = existing.entry_price + 1.5 * dist if existing.side == "long" else existing.entry_price - 1.5 * dist
+                sl_hit = candle_low <= stop_loss_price if existing.side == "long" else candle_high >= stop_loss_price
+                p1_hit = candle_high >= p1 if existing.side == "long" else candle_low <= p1
+                if p1_hit and not sl_hit:
+                    partial_result = broker.partial_close_position(symbol, p1, fraction=0.5, source="runner",
+                        meta={"runner": True, "strategy_type": strategy_type, "close_reason": "partial_take_profit_1_5r"})
+                    logger.info("[%s] partial close 1.5R @ %s pnl=%.2f", symbol, p1, partial_result.get("pnl", 0))
+                    stop_loss_price = existing.entry_price
 
         close_reason, trigger_price = _resolve_exit_trigger(existing, stop_loss_price, take_profit_price, candle_high, candle_low)
 

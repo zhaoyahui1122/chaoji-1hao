@@ -348,6 +348,31 @@ class PaperBroker:
             self._persist()
         return {"ok": False, "reason": "position_not_found"}
 
+    def partial_close_position(self, symbol, price, fraction=0.5, source="runner", meta=None):
+        """分批止盈：平掉 fraction 仓位，剩余止损推保本。"""
+        for pos in self.positions:
+            if pos.symbol != symbol:
+                continue
+            qty = pos.qty * fraction
+            execution_price = self._apply_slippage(pos.side, price, pos.slippage_rate, is_close=True)
+            gross_pnl = (execution_price - pos.entry_price) * qty if pos.side == "long" else (pos.entry_price - execution_price) * qty
+            exit_fee = self._calc_fee(execution_price * qty, pos.fee_rate)
+            net_pnl = gross_pnl - exit_fee
+            self.realized_pnl += net_pnl
+            pos.qty -= qty
+            pos.cumulative_fees += exit_fee
+            pos.stop_loss_price = pos.entry_price
+            resolved_meta = {**(meta or {}), "partial": True, "execution_price": execution_price, "net_pnl": net_pnl, "exit_fee": exit_fee}
+            order = PaperOrder(position_id=pos.position_id, symbol=pos.symbol, side=pos.side, price=execution_price,
+                qty=qty, status="closed", event_type="partial_close", source=source,
+                meta_json=json.dumps(resolved_meta, ensure_ascii=False))
+            self.orders.append(order)
+            append_order_event(symbol=pos.symbol, side=pos.side, price=execution_price, qty=qty, status="closed",
+                event_type="partial_close", position_id=pos.position_id, source=source, meta=resolved_meta)
+            self._persist()
+            return {"ok": True, "symbol": symbol, "pnl": net_pnl, "execution_price": execution_price, "remaining_qty": pos.qty}
+        return {"ok": False, "reason": "position_not_found"}
+
     def close_position(
         self,
         symbol: str,
