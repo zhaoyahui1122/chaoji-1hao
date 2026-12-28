@@ -23,6 +23,8 @@ class HistoryPositionResponse(BaseModel):
     exit_slippage_cost: float | None = None
     cumulative_slippage_cost: float | None = None
     open_meta_json: str | None = None
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
     status: str
     opened_at: str
     closed_at: str | None = None
